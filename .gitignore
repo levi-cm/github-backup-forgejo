@@ -1,0 +1,66 @@
+# Runtime configuration: commit only explicit templates.
+config/*
+!config/*.example
+
+# Current backup data and restored snapshots.
+data/
+snapshots/
+restore/
+restores/
+metadata/
+repositories/
+releases/
+attachments/
+lfs/
+wikis/
+
+# Forgejo runtime state and secret material.
+forgejo-data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.token
+*.credentials
+secrets.env
+
+# Authentication, private keys, and environment files.
+.env
+.env.*
+!.env.example
+.config/gh/
+hosts.yml
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# Generated state.
+logs/
+*.log
+*.lock
+*.pid
+activity-ratings.tsv
+repository-inventory.tsv
+repository-state.tsv
+forgejo-sync-state.tsv
+last-result.env
+last-full-success
+first-backup-complete
+
+# Python, test, editor, and temporary files.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+venv/
+.venv/
+*.swp
+*~
+.DS_Store
+.idea/
+.vscode/
