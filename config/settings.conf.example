@@ -1,0 +1,18 @@
+# Copy to config/settings.conf and keep the runtime file out of Git.
+
+# Warn and stop before updates when filesystem free space falls below this percentage.
+LOW_FREE_PERCENT=15
+
+# Force a complete GitHub metadata refresh at least this often.
+FULL_REFRESH_DAYS=7
+
+# Documentation-only policy; the scheduler never forgets or prunes snapshots.
+RETENTION_POLICY=keep-all
+
+# Set to 1 only after explicitly reviewing available capacity.
+ALLOW_LOW_SPACE=0
+
+# Keep this many authenticated REST requests available for other work.
+API_RESERVE=1500
+API_PASS_COST=20
+API_REPOSITORY_COST=15

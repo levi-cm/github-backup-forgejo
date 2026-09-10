@@ -1,0 +1,22 @@
+[Unit]
+Description=Calculate local GitHub repository activity ratings
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=backup
+Group=backup
+WorkingDirectory=/opt/github-backup-forgejo
+Environment=HOME=/var/lib/github-backup-forgejo
+Environment=XDG_CONFIG_HOME=/var/lib/github-backup-forgejo/.config
+Environment=GITHUB_BACKUP_BASE=/opt/github-backup-forgejo
+EnvironmentFile=-/etc/github-backup-forgejo/environment
+ExecStart=/usr/bin/python3 -B /opt/github-backup-forgejo/scripts/activity_ratings.py
+# A busy shared backup lock exits 75. Retry soon, even after repeated contention.
+Restart=on-failure
+RestartSec=60s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=false

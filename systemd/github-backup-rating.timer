@@ -1,0 +1,12 @@
+[Unit]
+Description=Rate local GitHub activity daily at 03:05 Europe/Berlin
+
+[Timer]
+OnCalendar=*-*-* 03:05:00 Europe/Berlin
+Persistent=true
+AccuracySec=1s
+Unit=github-backup-rating.service
+
+[Install]
+WantedBy=timers.target
+

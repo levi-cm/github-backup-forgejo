@@ -1,0 +1,3 @@
+# Optional minimum ratings, one owner/repository=rating entry per line (1-10).
+# Earned ratings above the configured minimum are retained.
+example-owner/important-project=10

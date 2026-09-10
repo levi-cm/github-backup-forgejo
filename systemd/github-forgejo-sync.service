@@ -1,0 +1,39 @@
+[Unit]
+Description=Synchronize successful local GitHub backups into Forgejo
+Requires=forgejo.service
+After=forgejo.service github-backup.service
+ConditionPathExists=/etc/github-backup-forgejo/forgejo-sync.token
+
+[Service]
+Type=oneshot
+User=backup
+Group=backup
+WorkingDirectory=/opt/github-backup-forgejo
+Environment=HOME=/var/lib/github-backup-forgejo
+Environment=GITHUB_BACKUP_BASE=/opt/github-backup-forgejo
+Environment=FORGEJO_URL=https://127.0.0.1:48731
+Environment=FORGEJO_CA_FILE=/etc/github-backup-forgejo/forgejo-ca.crt
+Environment=FORGEJO_TOKEN_FILE=%d/forgejo-token
+Environment=FORGEJO_SYNC_USERNAME=forgejo-sync
+EnvironmentFile=-/etc/github-backup-forgejo/environment
+LoadCredential=forgejo-token:/etc/github-backup-forgejo/forgejo-sync.token
+ExecStart=/opt/github-backup-forgejo/scripts/forgejo-sync.sh
+UMask=0077
+
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectHome=read-only
+ProtectSystem=strict
+ReadOnlyPaths=/opt/github-backup-forgejo
+ReadWritePaths=/opt/github-backup-forgejo/config /opt/github-backup-forgejo/.backup.lock
+InaccessiblePaths=/var/lib/github-backup-forgejo/.config/gh
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

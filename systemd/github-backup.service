@@ -1,0 +1,20 @@
+[Unit]
+Description=GitHub repository and metadata backup with restic snapshots
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=backup
+Group=backup
+WorkingDirectory=/opt/github-backup-forgejo
+Environment=HOME=/var/lib/github-backup-forgejo
+Environment=XDG_CONFIG_HOME=/var/lib/github-backup-forgejo/.config
+Environment=GITHUB_BACKUP_BASE=/opt/github-backup-forgejo
+EnvironmentFile=-/etc/github-backup-forgejo/environment
+ExecStart=/opt/github-backup-forgejo/scripts/backup.sh
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=false

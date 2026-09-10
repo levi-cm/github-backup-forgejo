@@ -1,0 +1,3 @@
+# Optional additional GitHub owners, one account or organization per line.
+# The owner authenticated through `gh auth login` is discovered automatically.
+example-owner
