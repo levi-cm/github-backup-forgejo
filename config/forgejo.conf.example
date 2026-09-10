@@ -1,0 +1,15 @@
+# Example Forgejo deployment settings. Copy this file before editing it.
+FORGEJO_VERSION="16.0.3"
+FORGEJO_ARCH="amd64"
+FORGEJO_SHA256="90afc533a9025a0d916543f8aca79e65c8df141cfe51f298197789e78d5af97d"
+FORGEJO_SIGNING_FINGERPRINT="EB114F5E6C0DC2BCDD183550A4B61A2DC5923710"
+FORGEJO_RELEASE_BASE_URL="https://code.forgejo.org/forgejo/forgejo/releases/download"
+
+FORGEJO_PORT="48731"
+FORGEJO_PRIVATE_IPV4_CIDRS="10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
+FORGEJO_ADMIN_USERNAME="backup-admin"
+FORGEJO_ORGANIZATION="example-owner"
+FORGEJO_READER_TEAM="Readers"
+
+# Leave empty to detect the container's primary IPv4 address during installation.
+FORGEJO_PUBLIC_HOST=""
