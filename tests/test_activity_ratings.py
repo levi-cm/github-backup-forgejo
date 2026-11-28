@@ -213,6 +213,34 @@ class ActivityRatingsTests(unittest.TestCase):
         self.assertEqual(activity_ratings.parse_utc(1788868800), CLOCK)
         self.assertEqual(activity_ratings.parse_utc(1788868800.0), CLOCK)
 
+    def test_cli_rates_empty_bare_mirror(self):
+        result = subprocess.run(
+            ["python3", str(MODULE_PATH), "--base", str(self.base), "--clock", "2026-09-08T12:00:00Z"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.base / "config" / "activity-ratings.tsv"
+        self.assertEqual(output.read_bytes().splitlines()[1].split(b"\t")[2], b"1")
+
+    def test_cli_keeps_prior_ratings_when_git_history_cannot_be_read(self):
+        for minute in range(5, 0, -1):
+            self.add_commit(CLOCK - timedelta(minutes=minute))
+        command = ["python3", str(MODULE_PATH), "--base", str(self.base), "--clock", "2026-09-08T12:00:00Z"]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.base / "config" / "activity-ratings.tsv"
+        prior = output.read_bytes()
+        self.assertEqual(prior.splitlines()[1].split(b"\t")[2], b"9")
+
+        mirror = self.repo / "repository"
+        (mirror / "HEAD").rename(mirror / "HEAD.saved")
+        result = subprocess.run(command, capture_output=True, text=True)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(output.read_bytes(), prior)
+        self.assertIn(str(mirror), result.stderr)
+        self.assertIn("not a git repository", result.stderr)
+
     def test_cli_refreshes_ratings_despite_invalid_timestamps_and_downloaded_json(self):
         # One bad record must not abort the CLI or prevent replacing a stale ratings file.
         stamp = "2026-09-08T12:00:00Z"
