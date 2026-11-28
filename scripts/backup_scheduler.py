@@ -11,7 +11,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
-from activity_ratings import calculate_ratings, parse_utc, read_overrides, utc_text, write_ratings
+from activity_ratings import GitReadError, calculate_ratings, parse_utc, read_overrides, utc_text, write_ratings
 from backup_lock import backup_lock
 
 INTERVALS = {10: 300, 9: 600, 8: 900, 7: 1200, 6: 1800, 5: 3600,
@@ -256,11 +256,15 @@ class Scheduler:
                         for row in rows.values()))
         if stale:
             self.log('Refreshing missing/stale activity ratings' + (' in memory for dry-run' if self.dry_run else ''))
-            ratings = calculate_ratings(self.base, self.clock)
-            if not self.dry_run:
-                # This process already holds the lock; do not invoke the locking CLI.
-                write_ratings(self.base, ratings, self.clock)
-            return {(r.owner, r.repository): r.rating for r in ratings}
+            try:
+                ratings = calculate_ratings(self.base, self.clock)
+            except GitReadError as error:
+                self.log(f'WARNING activity ratings refresh failed: {error}')
+            else:
+                if not self.dry_run:
+                    # This process already holds the lock; do not invoke the locking CLI.
+                    write_ratings(self.base, ratings, self.clock)
+                return {(r.owner, r.repository): r.rating for r in ratings}
         ratings = {}
         for key, row in rows.items():
             value = int(row['rating'])

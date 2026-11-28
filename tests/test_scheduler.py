@@ -592,6 +592,38 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777,0o600)
                 self.assertIn('rating',result.stdout.lower())
 
+    def test_ratings_refresh_failure_uses_cached_ratings_and_retries(self):
+        self.seed([('alice', 'demo', 10, 300)])
+        path = self.base / 'config/activity-ratings.tsv'
+        stale = CLOCK.timestamp() - 86401
+        os.utime(path, (stale, stale))
+        previous = path.read_bytes()
+
+        repositories = self.base / 'data/alice/repositories'
+        mirror = repositories / 'broken/repository'
+        for bare in (repositories / 'demo/repository', mirror):
+            subprocess.run(['git', 'init', '--bare', '-q', str(bare)], check=True)
+        git = ['git', f'--git-dir={mirror}']
+        tree = subprocess.check_output([*git, 'mktree'], input='', text=True).strip()
+        commit = subprocess.check_output([*git, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                                          'commit-tree', tree, '-m', 'fixture'], text=True).strip()
+        subprocess.run([*git, 'update-ref', 'refs/heads/main', commit], check=True)
+        commit_object = mirror / 'objects' / commit[:2] / commit[2:]
+        saved = commit_object.rename(self.fixture / 'saved-commit')
+
+        result = self.run_backup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f'{mirror}: git log failed:', result.stdout)
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertEqual(self.selected(), [('alice', 'demo')])
+        self.assertEqual(self.state('repository-state.tsv')[0]['last_success_utc'], STAMP)
+
+        saved.rename(commit_object)
+        next_tick = '2026-09-08T12:05:00Z'
+        result = self.run_backup('--clock', next_tick)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual({row['calculated_utc'] for row in self.state(path.name)}, {next_tick})
+
     def test_discovery_once_per_owner_and_persistent_tsvs_private(self):
         self.seed([('alice','demo',10,300)])
         result = self.run_backup()
