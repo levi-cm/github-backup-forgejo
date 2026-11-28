@@ -34,7 +34,8 @@ REPO_ROOT="$TARGET/data/$OWNER/repositories/$REPOSITORY"
 MIRROR="$REPO_ROOT/repository"
 [[ -d "$MIRROR" ]] || { echo "Restored repository mirror not found at $MIRROR" >&2; exit 4; }
 
-"$GIT_BIN" --git-dir="$MIRROR" rev-parse --is-bare-repository
+IS_BARE=$("$GIT_BIN" --git-dir="$MIRROR" rev-parse --is-bare-repository)
+[[ "$IS_BARE" == true ]] || { echo "Restored repository is not bare: $MIRROR" >&2; exit 4; }
 "$GIT_BIN" --git-dir="$MIRROR" fsck --full
 BRANCHES=$($GIT_BIN --git-dir="$MIRROR" for-each-ref --format='%(refname)' refs/heads refs/remotes | wc -l)
 TAGS=$($GIT_BIN --git-dir="$MIRROR" for-each-ref --format='%(refname)' refs/tags | wc -l)
