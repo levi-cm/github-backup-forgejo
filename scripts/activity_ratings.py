@@ -66,15 +66,24 @@ def rating_for_points(points):
     return 1 + sum(points >= threshold for threshold in THRESHOLDS)
 
 
-def git_output(arguments):
-    completed = subprocess.run(arguments, check=False, capture_output=True, text=True)
-    return completed.stdout if completed.returncode == 0 else ""
+class GitReadError(RuntimeError):
+    """Git could not read a local mirror."""
+
+
+def git_output(git_dir, *arguments):
+    completed = subprocess.run(
+        ["git", f"--git-dir={git_dir}", *arguments], check=False, capture_output=True, text=True,
+    )
+    if completed.returncode:
+        detail = completed.stderr.strip() or f"exit status {completed.returncode}"
+        raise GitReadError(f"{git_dir}: git {arguments[0]} failed: {detail}")
+    return completed.stdout
 
 
 def git_events(git_dir):
     """Yield deduplicated commit and tag events from every local ref."""
     commits = set()
-    raw_commits = git_output(["git", f"--git-dir={git_dir}", "log", "--all", "--format=%H%x00%ct"])
+    raw_commits = git_output(git_dir, "log", "--all", "--format=%H%x00%ct")
     for line in raw_commits.splitlines():
         try:
             commit_hash, seconds = line.split("\x00", 1)
@@ -87,10 +96,10 @@ def git_events(git_dir):
             yield key
 
     tags = set()
-    raw_tags = git_output([
-        "git", f"--git-dir={git_dir}", "for-each-ref", "refs/tags",
+    raw_tags = git_output(
+        git_dir, "for-each-ref", "refs/tags",
         "--format=%(refname:short)%00%(creatordate:iso-strict)",
-    ])
+    )
     for line in raw_tags.splitlines():
         try:
             name, timestamp = line.split("\x00", 1)
@@ -307,6 +316,9 @@ def main(argv=None):
     except BlockingIOError:
         print("Another backup or rating run holds .backup.lock", file=sys.stderr)
         return 75
+    except GitReadError as error:
+        print(error, file=sys.stderr)
+        return 1
     return 0
 
 
