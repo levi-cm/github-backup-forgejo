@@ -73,11 +73,11 @@ def install(gb, version, timeout=60, budget=None):
                 # GitHub returned a transient 499 for a slow GraphQL request (2026-11-29).
                 retryable = (error.code in (499,500,502,503,504) or
                              error.code in (403,429) and int(error.headers.get('x-ratelimit-remaining',1)) < 1)
+                if pace is not None:
+                    pace(error.headers)  # Failed requests count against the quota too.
                 if not retryable or http_retries == max_retries:
                     gb.logger.error('HTTP request failed (status %s); no credentials logged', error.code)
                     raise
-                if pace is not None:
-                    pace(error.headers)  # Failed requests count against the quota too.
                 delay = gb.calculate_retry_delay(http_retries,error.headers)
                 http_retries += 1
                 error.close()

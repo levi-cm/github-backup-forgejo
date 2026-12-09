@@ -46,6 +46,13 @@ class WindowBudgetTests(unittest.TestCase):
         self.assertEqual(budget.left(5000, 1000), 500)
         self.assertEqual(budget.left(4600, 1000), 100)
 
+    def test_newer_window_in_memory_wins_over_stale_unwritable_file(self):
+        WindowBudget(self.path, 500, 1500).left(5000, 1000)  # Older window on disk.
+        budget = WindowBudget(self.path, 500, 1500)
+        budget._write = lambda state: (_ for _ in ()).throw(OSError('disk full'))
+        self.assertEqual(budget.left(4900, 4600), 500)
+        self.assertEqual(budget.left(4500, 4600), 100)
+
     def test_env_round_trip(self):
         budget = WindowBudget.from_env(WindowBudget(self.path, 400, 2500).env())
         self.assertEqual((budget.path, budget.budget, budget.reserve), (self.path, 400, 2500))

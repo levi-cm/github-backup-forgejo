@@ -69,7 +69,9 @@ class WindowBudget:
 
     def floor(self, remaining, reset):
         """Remaining value at which the backup must stop in this window."""
-        state = (self.window if self.readonly and self.window else self._load()) or self.window
+        state = self.window if self.readonly and self.window else self._load()
+        if self.window and (state is None or self.window['reset'] > state['reset']):
+            state = self.window  # Newer than the file, e.g. when saving failed.
         if state is None or reset - state['reset'] > SAME_WINDOW_SECONDS:
             state = {'reset': int(reset), 'start': int(remaining)}
             self._save(state)

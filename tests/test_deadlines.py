@@ -18,14 +18,20 @@ class Deadlines(unittest.TestCase):
     def test_doubled(self):
         self.assertEqual(scheduler.INTERVALS,{10:600,9:1200,8:1800,7:2400,6:3600,5:7200,4:14400,3:21600,2:28800,1:43200})
     def test_budget_pause_extends_backup_deadline(self):
-        s = self.instance(); s.backup = sys.executable
-        code = "import time; print('x: API budget reached: 1 REST requests remain at floor 1; pausing 2s until reset', flush=True); time.sleep(1); print('done')"
-        status,_ = s.command([sys.executable,'-c',code],visible=True,timeout=.5)
-        self.assertEqual(status,0)
-        # Other commands keep their deadline.
-        s.backup = '/nonexistent'
-        status,_ = s.command([sys.executable,'-c',code],visible=True,timeout=.5)
-        self.assertEqual(status,124)
+        # Production path: the default github-backup is rewritten to the launcher.
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base/'venv/bin').mkdir(parents=True); (base/'scripts').mkdir()
+            (base/'venv/bin/python').symlink_to(sys.executable)
+            (base/'scripts/github_backup_launcher.py').write_text(
+                "import time; print('x: API budget reached: 1 REST requests remain at floor 1; pausing 2s until reset', flush=True); time.sleep(1); print('done')\n")
+            s = scheduler.Scheduler(argparse.Namespace(base=base,clock=None,dry_run=True,full=False))
+            self.assertEqual(s.backup, str(base/'venv/bin/github-backup'))
+            status,_ = s.command([s.backup,'owner'],visible=True,timeout=.5)
+            self.assertEqual(status,0)
+            # Other commands printing the same line keep their deadline.
+            status,_ = s.command([sys.executable,'-B',str(base/'scripts/github_backup_launcher.py')],visible=True,timeout=.5)
+            self.assertEqual(status,124)
     def test_stalled_pipe_grandchild(self):
         with tempfile.TemporaryDirectory() as directory:
             pidfile=Path(directory)/'pid'

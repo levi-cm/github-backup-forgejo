@@ -169,13 +169,13 @@ class Scheduler:
         # A hidden command's stderr is collected only into a given bytearray.
         if timeout is None:
             timeout = 21600 if args[0] == self.backup else (7200 if args[0] == self.restic else 300)
+        paced = args[0] == self.backup  # Before the launcher rewrite below.
         if args[0] == self.backup and self.backup == str(self.base / 'venv/bin/github-backup'):
             args = [str(self.base / 'venv/bin/python'), '-B',
                     str(self.base / 'scripts/github_backup_launcher.py'), *args[1:]]
         process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if visible else subprocess.PIPE,
                                    cwd=cwd, start_new_session=True)
         deadline = time.monotonic() + timeout
-        paced = args[0] == self.backup
         output = bytearray()
         pending = bytearray()
         incomplete = False
