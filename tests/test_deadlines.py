@@ -25,7 +25,9 @@ class Deadlines(unittest.TestCase):
             (base/'venv/bin/python').symlink_to(sys.executable)
             (base/'scripts/github_backup_launcher.py').write_text(
                 "import time; print('x: API budget reached: 1 REST requests remain at floor 1; pausing 2s until reset', flush=True); time.sleep(1); print('done')\n")
-            s = scheduler.Scheduler(argparse.Namespace(base=base,clock=None,dry_run=True,full=False))
+            with mock.patch.dict(os.environ):
+                os.environ.pop('GITHUB_BACKUP_BIN', None)
+                s = scheduler.Scheduler(argparse.Namespace(base=base,clock=None,dry_run=True,full=False))
             self.assertEqual(s.backup, str(base/'venv/bin/github-backup'))
             status,_ = s.command([s.backup,'owner'],visible=True,timeout=.5)
             self.assertEqual(status,0)

@@ -141,6 +141,17 @@ class PacingTests(unittest.TestCase):
         self.request(4995)
         self.assertEqual(self.clock.sleeps[0], 1600 - 1000 + launcher.RESET_MARGIN_SECONDS)
 
+    def test_non_retryable_error_is_paced_before_raising(self):
+        from urllib.error import HTTPError
+        self.request(4999)
+        def missing(request, context=None, timeout=None):
+            raise HTTPError('https://api.github.com/x', 404, 'Not Found',
+                            {'x-ratelimit-remaining': '4996', 'x-ratelimit-reset': '1600'}, None)
+        self.gb.urlopen = missing
+        with self.assertRaises(HTTPError):
+            self.gb.make_request_with_retry(object(), None, 1)
+        self.assertEqual(len(self.clock.sleeps), 1)
+
     def test_reserve_pauses_even_with_budget_left(self):
         self.request(101)
         self.assertEqual(self.clock.sleeps, [])
