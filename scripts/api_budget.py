@@ -48,6 +48,12 @@ class WindowBudget:
     def _save(self, state):
         if self.readonly:
             return
+        try:
+            self._write(state)
+        except OSError:
+            pass  # The in-memory window still bounds this process.
+
+    def _write(self, state):
         temporary = None
         try:
             with tempfile.NamedTemporaryFile('w', dir=self.path.parent, prefix=f'.{self.path.name}.',
@@ -63,7 +69,7 @@ class WindowBudget:
 
     def floor(self, remaining, reset):
         """Remaining value at which the backup must stop in this window."""
-        state = self.window if self.readonly and self.window else self._load()
+        state = (self.window if self.readonly and self.window else self._load()) or self.window
         if state is None or reset - state['reset'] > SAME_WINDOW_SECONDS:
             state = {'reset': int(reset), 'start': int(remaining)}
             self._save(state)

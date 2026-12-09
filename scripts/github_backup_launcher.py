@@ -76,6 +76,8 @@ def install(gb, version, timeout=60, budget=None):
                 if not retryable or http_retries == max_retries:
                     gb.logger.error('HTTP request failed (status %s); no credentials logged', error.code)
                     raise
+                if pace is not None:
+                    pace(error.headers)  # Failed requests count against the quota too.
                 delay = gb.calculate_retry_delay(http_retries,error.headers)
                 http_retries += 1
                 error.close()

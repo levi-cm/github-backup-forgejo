@@ -41,6 +41,11 @@ class WindowBudgetTests(unittest.TestCase):
         self.assertEqual(budget.left(4700, 1000), 200)
         self.assertFalse(self.path.exists())
 
+    def test_unwritable_state_keeps_window_in_memory(self):
+        budget = WindowBudget(Path(self.tmp.name) / 'missing' / 'api-budget.json', 500, 1500)
+        self.assertEqual(budget.left(5000, 1000), 500)
+        self.assertEqual(budget.left(4600, 1000), 100)
+
     def test_env_round_trip(self):
         budget = WindowBudget.from_env(WindowBudget(self.path, 400, 2500).env())
         self.assertEqual((budget.path, budget.budget, budget.reserve), (self.path, 400, 2500))
@@ -117,6 +122,17 @@ class PacingTests(unittest.TestCase):
         self.responses.append({})
         self.gb.make_request_with_retry(object(), None, 1)
         self.assertEqual(self.clock.sleeps, [])
+
+    def test_failed_responses_are_paced_too(self):
+        from urllib.error import HTTPError
+        self.request(4999)
+        def failing(request, context=None, timeout=None):
+            self.gb.urlopen = original
+            raise HTTPError('https://api.github.com/x', 502, 'Bad Gateway',
+                            {'x-ratelimit-remaining': '4996', 'x-ratelimit-reset': '1600'}, None)
+        original, self.gb.urlopen = self.gb.urlopen, failing
+        self.request(4995)
+        self.assertEqual(self.clock.sleeps[0], 1600 - 1000 + launcher.RESET_MARGIN_SECONDS)
 
     def test_reserve_pauses_even_with_budget_left(self):
         self.request(101)

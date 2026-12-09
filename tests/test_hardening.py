@@ -128,6 +128,12 @@ class HealthTests(unittest.TestCase):
   self.assertNotIn('backup-overdue',a['issues']);self.assertEqual(self.system.actions,[])
   self.now+=health.BACKUP_OVERDUE;a=self.check()
   self.assertIn('backup-overdue',a['issues'])
+ def test_budget_paused_child_with_advancing_log_is_not_stalled(self):
+  (self.base/'logs').mkdir(exist_ok=True)
+  log=self.base/'logs/run-20261209T100000Z.log';log.write_text('x\n')
+  self.assertFalse(health.run_log_quiet(self.base,log.stat().st_mtime+600))
+  self.assertTrue(health.run_log_quiet(self.base,log.stat().st_mtime+health.RUN_LOG_QUIET+1))
+  self.assertTrue(health.run_log_quiet(self.base/'missing',0))
  def test_long_running_backup_is_not_stale(self):
   self.completed(self.now-20000)
   self.system.records['github-backup.service'].update(ActiveState='activating',MainPID=str(os.getpid()),age=20000)

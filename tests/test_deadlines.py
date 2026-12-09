@@ -17,6 +17,15 @@ class Deadlines(unittest.TestCase):
         return scheduler.Scheduler(argparse.Namespace(base=Path('/tmp'),clock=None,dry_run=True,full=False))
     def test_doubled(self):
         self.assertEqual(scheduler.INTERVALS,{10:600,9:1200,8:1800,7:2400,6:3600,5:7200,4:14400,3:21600,2:28800,1:43200})
+    def test_budget_pause_extends_backup_deadline(self):
+        s = self.instance(); s.backup = sys.executable
+        code = "import time; print('x: API budget reached: 1 REST requests remain at floor 1; pausing 2s until reset', flush=True); time.sleep(1); print('done')"
+        status,_ = s.command([sys.executable,'-c',code],visible=True,timeout=.5)
+        self.assertEqual(status,0)
+        # Other commands keep their deadline.
+        s.backup = '/nonexistent'
+        status,_ = s.command([sys.executable,'-c',code],visible=True,timeout=.5)
+        self.assertEqual(status,124)
     def test_stalled_pipe_grandchild(self):
         with tempfile.TemporaryDirectory() as directory:
             pidfile=Path(directory)/'pid'

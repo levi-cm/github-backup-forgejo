@@ -36,6 +36,8 @@ PROGRESS_HEADER = ('owner', 'repository', 'full_refresh_utc')
 COST_HEADER = ('owner', 'repository', 'full_requests', 'incremental_requests')
 REQUEST = re.compile(r'Requesting https://api\.github\.com/(\S+)')
 REPOSITORY_PATH = re.compile(r'repos/([^/?\s]+)/([^/?\s]+)')
+# Logged by the github-backup launcher when the hourly budget is used up.
+BUDGET_PAUSE = re.compile(r'API budget reached: .* pausing ([0-9]+)s')
 TOKEN = re.compile(r'gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+')
 OWNER = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}')
 REPOSITORY = re.compile(r'[A-Za-z0-9_.-]+')
@@ -173,6 +175,7 @@ class Scheduler:
         process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if visible else subprocess.PIPE,
                                    cwd=cwd, start_new_session=True)
         deadline = time.monotonic() + timeout
+        paced = args[0] == self.backup
         output = bytearray()
         pending = bytearray()
         incomplete = False
@@ -182,10 +185,14 @@ class Scheduler:
                 os.set_blocking(pipe.fileno(), False)
                 selector.register(pipe, selectors.EVENT_READ)
         def emit(raw):
-            nonlocal incomplete
+            nonlocal incomplete, deadline
             line = raw.decode('utf-8', errors='replace')
             if detect_incomplete and INCOMPLETE.search(line):
                 incomplete = True
+            pause = BUDGET_PAUSE.search(line) if paced else None
+            if pause:
+                # Budget pauses are not stalls; the coordinator ceiling still bounds the run.
+                deadline += int(pause[1])
             self.log(line.rstrip())
         def terminate():
             for sig in (signal.SIGTERM, signal.SIGKILL):

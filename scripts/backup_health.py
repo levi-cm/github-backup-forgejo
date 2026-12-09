@@ -21,6 +21,9 @@ SYNC = 'github-forgejo-sync.service'
 GRACE = 1800
 # The backup timer is hourly: tolerate one missed tick before calling it overdue.
 BACKUP_OVERDUE = 2*3600+GRACE
+# A github-backup child paused for the hourly API budget logs once per window;
+# an old child counts as stalled only when the run log has also gone quiet.
+RUN_LOG_QUIET = 2*3600
 COOLDOWN = 1800
 WINDOW = 21600
 MAX_RECOVERIES = 3
@@ -143,6 +146,13 @@ def maintenance_issues(base,now,seen=False):
     if not isinstance(finished,(int,float)) or now-finished>MAINTENANCE_MAX_AGE:return ['restic-maintenance-overdue']
     return []
 
+def run_log_quiet(base,now):
+    try:
+        newest=max((base/'logs').glob('run-*.log'),key=lambda p:p.name,default=None)
+        return newest is None or now-newest.stat().st_mtime>RUN_LOG_QUIET
+    except OSError:
+        return True
+
 def check(base,system,now=None,boot_age=None,protector=None):
     now=time.time() if now is None else now
     boot_age=float(Path('/proc/uptime').read_text().split()[0]) if boot_age is None else boot_age
@@ -226,7 +236,8 @@ def check(base,system,now=None,boot_age=None,protector=None):
             if child['name']=='restic':return 7200+300
             if child['name'] in ('gh','git','git-lfs'):return 300+300
             return 21600+300
-        overdue=[c for c in children if c['age']>child_limit(c)]
+        quiet=name!=BACKUP or run_log_quiet(base,now)
+        overdue=[c for c in children if c['age']>child_limit(c) and (quiet or c['name'] in ('restic','gh','git','git-lfs'))]
         if overdue:
             child=max(overdue,key=lambda c:c['age']);issues.append('child-overdue:'+name)
             target=name+':child'
