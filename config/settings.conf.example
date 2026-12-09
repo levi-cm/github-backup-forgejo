@@ -12,7 +12,14 @@ RETENTION_POLICY=keep-all
 # Set to 1 only after explicitly reviewing available capacity.
 ALLOW_LOW_SPACE=0
 
-# Keep this many authenticated REST requests available for other work.
+# The backup is a fail-safe: other clients of the same GitHub account come first.
+# Never start or continue REST requests while fewer than this many remain.
 API_RESERVE=1500
+# At most this many REST requests per rate-limit window (one hour), measured
+# from GitHub's remaining counter and enforced across runs and per request.
+API_HOURLY_BUDGET=500
+# Planning estimates: run overhead, and per repository until a pass has been
+# measured (config/repository-cost.tsv keeps the measured values).
 API_PASS_COST=20
 API_REPOSITORY_COST=15
+API_FULL_REPOSITORY_COST=30

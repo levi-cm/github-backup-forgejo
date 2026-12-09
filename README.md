@@ -7,7 +7,7 @@ This project is designed for a dedicated Debian LXC. Forgejo is a presentation l
 ## What it provides
 
 - Complete bare Git mirrors, refs, history, wikis, LFS objects, metadata, releases, assets, and attachments supported by `python-github-backup`.
-- Activity-aware scheduling every five minutes and a weekly full refresh.
+- Hourly activity-aware scheduling within an hourly GitHub API budget, and a weekly full refresh spread over as many hours as it needs.
 - A 1,500-request GitHub REST quota reserve by default.
 - Mandatory restic snapshots before and after selected updates.
 - A GitHub-like Forgejo browser with private repositories and authenticated HTTPS clone access.
@@ -206,7 +206,7 @@ sudo systemctl list-timers \
   github-backup.timer github-backup-rating.timer github-forgejo-sync.timer
 ```
 
-The activity ratings recalculate daily at 03:05 in `Europe/Berlin`. The scheduler starts every five minutes, and Forgejo synchronization starts two minutes after each five-minute boundary. All timers use `Persistent=true`.
+The activity ratings recalculate daily at 03:05 in `Europe/Berlin`. The scheduler starts hourly at 20 minutes past the hour, and Forgejo synchronization starts five minutes after each ten-minute boundary. All timers use `Persistent=true`.
 
 ## Activity scheduling
 
@@ -214,20 +214,24 @@ Every unique event contributes its weight, decayed with a seven-day half-life; e
 
 | Rating | Decayed points | Backup interval |
 |---:|---:|---:|
-| 10 | at least 32, or 14 commits in 7 days | 5 minutes |
-| 9 | 16 to less than 32 | 10 minutes |
-| 8 | 8 to less than 16 | 15 minutes |
-| 7 | 4 to less than 8 | 20 minutes |
-| 6 | 2 to less than 4 | 30 minutes |
-| 5 | 1 to less than 2 | 60 minutes |
-| 4 | 0.50 to less than 1 | 120 minutes |
-| 3 | 0.25 to less than 0.50 | 180 minutes |
-| 2 | 0.10 to less than 0.25 | 240 minutes |
-| 1 | less than 0.10 | 360 minutes |
+| 10 | at least 32, or 14 commits in 7 days | 10 minutes |
+| 9 | 16 to less than 32 | 20 minutes |
+| 8 | 8 to less than 16 | 30 minutes |
+| 7 | 4 to less than 8 | 40 minutes |
+| 6 | 2 to less than 4 | 60 minutes |
+| 5 | 1 to less than 2 | 120 minutes |
+| 4 | 0.50 to less than 1 | 240 minutes |
+| 3 | 0.25 to less than 0.50 | 360 minutes |
+| 2 | 0.10 to less than 0.25 | 480 minutes |
+| 1 | less than 0.10 | 720 minutes |
 
-New repositories and repositories whose remote timestamps advance are promoted immediately. Activity that does not change those timestamps can remain unseen until a rating-1 repository's next six-hour pass. Put quiet but critical repositories in `rating-overrides.conf` with a minimum rating.
+New repositories and repositories whose remote timestamps advance are promoted immediately. Activity that does not change those timestamps can remain unseen until a rating-1 repository's next twelve-hour pass. Put quiet but critical repositories in `rating-overrides.conf` with a minimum rating.
 
-Each run reserves 1,500 authenticated REST requests by default and estimates 20 requests of run overhead plus 15 per repository. When quota is tight, higher ratings and then the longest-overdue repositories win; remaining repositories are deferred. The quota is checked again after every owner batch.
+The backup is a fail-safe and spends at most `API_HOURLY_BUDGET` (default 500) authenticated REST requests per rate-limit window. The budget is measured from GitHub's remaining counter, so requests by other clients during a run count against it too, and it holds across runs in the same window. The backup never spends below `API_RESERVE` (default 1,500) remaining requests. The coordinator checks the budget before every chunk; the github-backup launcher checks it after every API response it receives (release-asset downloads take a separate path) and pauses until the window resets when it is used up. A single large repository is therefore spread across hours instead of overshooting; budget pauses extend the coordinator's command deadline, and the health watchdog treats a paused child as alive while its run log keeps advancing.
+
+Plans use each repository's measured REST requests from its last pass (`config/repository-cost.tsv`, counted from the tool's request log) or the `API_REPOSITORY_COST`/`API_FULL_REPOSITORY_COST` estimates. When demand exceeds the budget, the repositories most overdue relative to their own interval go first, so intervals stretch alike and no rating starves; the rest are deferred to the next run.
+
+The weekly full refresh is tracked per repository in `config/full-refresh-progress.tsv`. A repository's pending full refresh replaces its next pass, and before that it only uses budget left over. `last-full-success` is written once every discovered repository has been refreshed in the cycle, so deferred work never restarts completed work.
 
 ## Restore
 

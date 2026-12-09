@@ -25,7 +25,9 @@ set -euo pipefail
 case "${1:-}" in
   auth) exit 0 ;;
   api)
-    if [[ "$*" == *'/user/repos?'* ]]; then
+    if [[ "$*" == *'affiliation=collaborator'* ]]; then
+      :  # no collaborator/organization-member repositories
+    elif [[ "$*" == *'/user/repos?'* ]]; then
       printf 'live-repo\t1\t2026-09-01T00:00:00Z\t2026-09-01T00:00:00Z\n'
     elif [[ "$*" == *'/orgs/sample-org/repos?'* ]]; then
       printf 'org-repo\t1\t2026-09-01T00:00:00Z\t2026-09-01T00:00:00Z\n'

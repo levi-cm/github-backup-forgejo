@@ -6,6 +6,10 @@ ConditionPathExists=/etc/github-backup-forgejo/forgejo-sync.token
 
 [Service]
 Type=oneshot
+TimeoutStartSec=8h
+TimeoutStopSec=10min
+KillMode=control-group
+SuccessExitStatus=75
 User=backup
 Group=backup
 WorkingDirectory=/opt/github-backup-forgejo

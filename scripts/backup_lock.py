@@ -23,4 +23,3 @@ def backup_lock(base, dry_run=False):
     finally:
         for descriptor in reversed(descriptors):
             os.close(descriptor)
-

@@ -9,4 +9,3 @@ Unit=github-backup-rating.service
 
 [Install]
 WantedBy=timers.target
-

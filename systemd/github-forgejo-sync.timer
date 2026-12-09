@@ -1,12 +1,11 @@
 [Unit]
-Description=Synchronize successful GitHub backups into Forgejo every five minutes
+Description=Synchronize successful GitHub backups into Forgejo every ten minutes
 
 [Timer]
-OnCalendar=*:02/5
+OnCalendar=*:05/10
 Persistent=true
 AccuracySec=30s
 Unit=github-forgejo-sync.service
 
 [Install]
 WantedBy=timers.target
-

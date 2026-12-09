@@ -1,0 +1,24 @@
+[Unit]
+Description=Weekly restic integrity check and snapshot-preserving index compaction
+# A timer start during a backup or sync queues behind it instead of
+# colliding on the shared backup lock.
+After=github-backup.service github-forgejo-sync.service
+
+[Service]
+Type=oneshot
+# Observed run time is under ten minutes; a hang fails visibly.
+TimeoutStartSec=2h
+User=backup
+Group=backup
+WorkingDirectory=/opt/github-backup-forgejo
+Environment=HOME=/var/lib/github-backup-forgejo
+Environment=XDG_CACHE_HOME=/var/lib/github-backup-forgejo/.cache
+Environment=TMPDIR=/var/tmp
+Environment=GITHUB_BACKUP_BASE=/opt/github-backup-forgejo
+EnvironmentFile=-/etc/github-backup-forgejo/environment
+ExecStart=/opt/github-backup-forgejo/scripts/restic-maintenance.sh
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=false

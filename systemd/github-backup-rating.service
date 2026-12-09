@@ -1,5 +1,8 @@
 [Unit]
 Description=Calculate local GitHub repository activity ratings
+# The daily tick usually lands inside a running backup and skipped on the busy
+# lock; queue behind backup/sync (as forgejo-sync does) so it runs afterwards.
+After=github-backup.service github-forgejo-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -12,9 +15,11 @@ Environment=XDG_CONFIG_HOME=/var/lib/github-backup-forgejo/.config
 Environment=GITHUB_BACKUP_BASE=/opt/github-backup-forgejo
 EnvironmentFile=-/etc/github-backup-forgejo/environment
 ExecStart=/usr/bin/python3 -B /opt/github-backup-forgejo/scripts/activity_ratings.py
-# A busy shared backup lock exits 75. Retry soon, even after repeated contention.
+# Busy lock is a clean skip; backups refresh stale ratings. Genuine errors retry.
+SuccessExitStatus=75
+RestartPreventExitStatus=75
 Restart=on-failure
-RestartSec=60s
+RestartSec=15min
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

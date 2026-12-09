@@ -2,22 +2,42 @@
 """Activity-aware, quota-budgeted GitHub backup coordinator."""
 import argparse
 import csv
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import selectors
+import signal
+import time
 import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
 
 from activity_ratings import calculate_ratings, parse_utc, read_overrides, utc_text, write_ratings
+from api_budget import ENV as BUDGET_ENV, SAME_WINDOW_SECONDS, WindowBudget
 from backup_lock import backup_lock
 
-INTERVALS = {10: 300, 9: 600, 8: 900, 7: 1200, 6: 1800, 5: 3600,
-             4: 7200, 3: 10800, 2: 14400, 1: 21600}
+INTERVALS = {10: 600, 9: 1200, 8: 1800, 7: 2400, 6: 3600, 5: 7200,
+             4: 14400, 3: 21600, 2: 28800, 1: 43200}
+COORDINATOR_SECONDS = 24 * 3600
+CLEANUP_SECONDS = 3 * 3600
+
 STATE_HEADER = ('owner', 'repository', 'last_success_utc')
 INVENTORY_HEADER = ('owner', 'repository', 'pushed_at', 'updated_at')
+ABSENT_HEADER = ('owner', 'repository', 'absent_since_utc', 'last_warning_utc')
+ABSENT_WARNING_SECONDS = 86400
+# Per-repository full refreshes of the current cycle. A cycle ends, and
+# last-full-success is written, only once every discovered repository has a
+# refresh newer than the previous marker, so deferred work never restarts it.
+PROGRESS_HEADER = ('owner', 'repository', 'full_refresh_utc')
+# REST requests the last successful pass of each kind used per repository.
+COST_HEADER = ('owner', 'repository', 'full_requests', 'incremental_requests')
+REQUEST = re.compile(r'Requesting https://api\.github\.com/(\S+)')
+REPOSITORY_PATH = re.compile(r'repos/([^/?\s]+)/([^/?\s]+)')
+# Logged by the github-backup launcher when the hourly budget is used up.
+BUDGET_PAUSE = re.compile(r'API budget reached: .* pausing ([0-9]+)s')
 TOKEN = re.compile(r'gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+')
 OWNER = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}')
 REPOSITORY = re.compile(r'[A-Za-z0-9_.-]+')
@@ -43,9 +63,36 @@ class Abort(Exception):
         self.code = code
 
 
+class Deadline(BaseException):
+    """Coordinator ceiling/recovery signal. Not an Exception, so the broad
+    cleanup handlers (cleanup_owner, the snapshot gate) cannot swallow it and
+    let the pass continue."""
+    code = 124
+
+
 def redact(message):
     message = re.sub(r'https://[^\s/]*@github\.com/', 'https://github.com/', str(message))
     return TOKEN.sub('[REDACTED]', message)
+
+
+def count_requests(output):
+    """REST requests per (owner, repository) in github-backup output.
+
+    Paginated follow-ups use /repositories/{id}/ URLs and belong to the
+    repository being processed. GraphQL has its own quota; account-level calls
+    (/user, /user/repos) are pass overhead. Keys are case-folded."""
+    counts = {}
+    current = None
+    for match in REQUEST.finditer(output):
+        path = match[1]
+        repository = REPOSITORY_PATH.match(path)
+        if repository:
+            current = (repository[1].casefold(), repository[2].casefold())
+        elif not path.startswith('repositories/'):
+            continue
+        if current:
+            counts[current] = counts.get(current, 0) + 1
+    return counts
 
 
 def read_tsv(path):
@@ -97,10 +144,15 @@ class Scheduler:
         self.pending_sanitization = set()
         self.sanitized_owners = set()
         self.result_values = None
+        self.last_status = None
+        self.snapshot_ok = None
         self.gh = os.environ.get('GH_BIN', '/usr/bin/gh')
         self.restic = os.environ.get('RESTIC_BIN', '/usr/bin/restic')
         self.backup = os.environ.get('GITHUB_BACKUP_BIN', str(self.base / 'venv/bin/github-backup'))
         self.git = os.environ.get('GIT_BIN', '/usr/bin/git')
+        # Pauses between attempts of the coordinator's own read-only gh calls,
+        # so a short DNS/connection outage does not fail the pass.
+        self.gh_retry_delays = [float(d) for d in os.environ.get('GH_RETRY_DELAYS', '5 15 30').split()]
 
     def log(self, message):
         line = f'{utc_text(datetime.now(timezone.utc))} {redact(message)}'
@@ -109,20 +161,114 @@ class Scheduler:
             self.log_stream.write(line + '\n')
             self.log_stream.flush()
 
-    def command(self, args, *, visible=False, cwd=None, detect_incomplete=False):
-        if visible:
-            incomplete = False
-            with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, errors='replace', cwd=cwd) as process:
-                for line in process.stdout:
-                    if detect_incomplete and INCOMPLETE.search(line):
-                        incomplete = True
-                    self.log(line.rstrip())
-                status = process.wait()
-                return status or int(incomplete), ''
-        result = subprocess.run(args, capture_output=True, text=True, errors='replace', cwd=cwd)
-        # API errors can contain credentials. Do not print raw stderr.
-        return result.returncode, result.stdout
+    def command(self, args, *, visible=False, cwd=None, detect_incomplete=False, timeout=None,
+                capture=False, stderr=None):
+        # Wall deadlines include EOF: descendants can inherit pipes after the
+        # direct child exits. Every command owns an isolated process group.
+        # Visible output is logged; it is also returned only with capture=True.
+        # A hidden command's stderr is collected only into a given bytearray.
+        if timeout is None:
+            timeout = 21600 if args[0] == self.backup else (7200 if args[0] == self.restic else 300)
+        paced = args[0] == self.backup  # Before the launcher rewrite below.
+        if args[0] == self.backup and self.backup == str(self.base / 'venv/bin/github-backup'):
+            args = [str(self.base / 'venv/bin/python'), '-B',
+                    str(self.base / 'scripts/github_backup_launcher.py'), *args[1:]]
+        process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if visible else subprocess.PIPE,
+                                   cwd=cwd, start_new_session=True)
+        deadline = time.monotonic() + timeout
+        output = bytearray()
+        pending = bytearray()
+        incomplete = False
+        selector = selectors.DefaultSelector()
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                os.set_blocking(pipe.fileno(), False)
+                selector.register(pipe, selectors.EVENT_READ)
+        def emit(raw):
+            nonlocal incomplete, deadline
+            line = raw.decode('utf-8', errors='replace')
+            if detect_incomplete and INCOMPLETE.search(line):
+                incomplete = True
+            pause = BUDGET_PAUSE.search(line) if paced else None
+            if pause:
+                # Budget pauses are not stalls; the coordinator ceiling still bounds the run.
+                deadline += int(pause[1])
+            self.log(line.rstrip())
+        def terminate():
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(process.pid, sig)
+                except ProcessLookupError:
+                    break
+                if sig == signal.SIGTERM:
+                    time.sleep(1)
+            process.wait(timeout=5)
+        try:
+            while selector.get_map() or process.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    terminate()
+                    self.log(f'ERROR command deadline exceeded ({timeout}s); process group terminated')
+                    return 124, ''
+                if not selector.get_map():
+                    # Both pipes are at EOF: wait for the exit itself. An empty
+                    # select() would sleep its full timeout on almost every
+                    # short command (hundreds of git calls per snapshot gate).
+                    try:
+                        process.wait(timeout=min(remaining, .2))
+                    except subprocess.TimeoutExpired:
+                        pass
+                    continue
+                for key, _ in selector.select(min(remaining, .2)):
+                    raw = os.read(key.fileobj.fileno(), 65536)
+                    if not raw:
+                        selector.unregister(key.fileobj)
+                        continue
+                    if visible:
+                        if capture:
+                            output.extend(raw)
+                        pending.extend(raw)
+                        while b'\n' in pending:
+                            line, _, rest = pending.partition(b'\n')
+                            pending[:] = rest
+                            emit(line)
+                        if len(pending) > 65536:
+                            emit(bytes(pending)); pending.clear()
+                    elif key.fileobj is process.stdout:
+                        output.extend(raw)
+                    elif stderr is not None:
+                        stderr.extend(raw)
+                # stderr is drained but deliberately never displayed.
+            if visible and pending:
+                emit(bytes(pending))
+            return process.wait() or int(incomplete), output.decode('utf-8', errors='replace')
+        finally:
+            if process.poll() is None or selector.get_map():
+                terminate()
+            selector.close()
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+    def gh_read(self, *args):
+        """Run a read-only gh command, retrying failed attempts (gh itself does
+        not retry name-resolution or connection errors). Deadline expiry (124)
+        and definitive HTTP 4xx responses are not retried; a persistent
+        failure is returned to the caller."""
+        for delay in (*self.gh_retry_delays, None):
+            errors = bytearray()
+            status, output = self.command([self.gh, *args], stderr=errors)
+            if status in (0, 124) or delay is None:
+                return status, output
+            # gh reports API failures as "gh: <message> (HTTP nnn)". Rate
+            # limiting and GitHub's transient 499 can still recover.
+            message = errors.decode('utf-8', errors='replace')
+            client_error = re.search(r'\(HTTP (4(?!29|99)[0-9][0-9])\)', message)
+            if client_error and 'rate limit' not in message.lower():
+                self.log(f'WARNING GitHub CLI {args[0]} request failed (HTTP {client_error[1]}); not retried')
+                return status, output
+            self.log(f'WARNING GitHub CLI {args[0]} request failed (exit {status}); retrying in {delay}s')
+            time.sleep(delay)
 
     def settings(self):
         values = {}
@@ -133,8 +279,12 @@ class Scheduler:
                 if '=' in line:
                     key, value = line.split('=', 1)
                     values.setdefault(key.strip(), value.strip())
+        # API_HOURLY_BUDGET caps the backup's REST use per rate-limit window,
+        # measured from GitHub's remaining counter. The *_REPOSITORY_COST values
+        # are planning estimates for repositories without a measured pass yet.
         defaults = {'LOW_FREE_PERCENT': 15, 'FULL_REFRESH_DAYS': 7,
-                    'API_RESERVE': 1500, 'API_PASS_COST': 20, 'API_REPOSITORY_COST': 15}
+                    'API_RESERVE': 1500, 'API_HOURLY_BUDGET': 500, 'API_PASS_COST': 20,
+                    'API_REPOSITORY_COST': 15, 'API_FULL_REPOSITORY_COST': 30}
         for key, default in defaults.items():
             value = values.get(key, str(default))
             if not re.fullmatch(r'[0-9]+', value) or int(value) < 1:
@@ -146,19 +296,44 @@ class Scheduler:
         return defaults
 
     def quota(self):
-        status, output = self.command([self.gh, 'api', 'rate_limit', '--jq',
-                                       '.resources.core | [.remaining, .reset] | @tsv'])
+        status, output = self.gh_read('api', 'rate_limit', '--jq',
+                                      '.resources.core | [.remaining, .reset] | @tsv')
         fields = output.strip().split('\t')
         if status or len(fields) != 2 or not all(re.fullmatch(r'[0-9]+', f) for f in fields):
             raise Abort(16, 'Unable to read REST core quota; deferring repository updates')
         remaining, reset = map(int, fields)
-        self.log(f'REST core quota remaining={remaining} reset={reset} reserve={self.options["API_RESERVE"]}')
-        return remaining
+        left = self.budget.left(remaining, reset)
+        self.log(f'REST core quota remaining={remaining} reset={reset} reserve={self.options["API_RESERVE"]} '
+                 f'hourly_budget={self.options["API_HOURLY_BUDGET"]} budget_left={left}')
+        return remaining, reset, left
+
+    def optional_tsv(self, name):
+        """Read a bookkeeping TSV whose loss only costs extra work."""
+        try:
+            return read_tsv(self.config / name)
+        except (OSError, ValueError, csv.Error) as error:
+            self.log(f'WARNING ignoring unreadable {name}: {error}')
+            return {}
+
+    def estimate(self, costs, key, full):
+        field, default = (('full_requests', 'API_FULL_REPOSITORY_COST') if full
+                          else ('incremental_requests', 'API_REPOSITORY_COST'))
+        value = costs.get(key, {}).get(field) or ''
+        return int(value) if re.fullmatch(r'[0-9]+', value) and int(value) > 0 else self.options[default]
+
+    def record_snapshot_outcome(self, tag, ok):
+        self.snapshot_ok = ok
+        retry = self.config / 'snapshot-retry-required'
+        if not ok:
+            retry.touch(mode=0o600)
+        elif tag.startswith('post-'):
+            retry.unlink(missing_ok=True)
 
     def snapshot(self, tag):
         if tag == 'post-errors' and self.error_snapshot_attempted:
             return self.error_snapshot_completed
         if not self.credentials_safe_for_snapshot():
+            self.record_snapshot_outcome(tag, False)
             try:
                 self.log(f'ERROR refusing {tag} snapshot: Git credential cleanup failed')
             except Exception:
@@ -166,12 +341,43 @@ class Scheduler:
             return False
         if tag == 'post-errors':
             self.error_snapshot_attempted = True
-        status, _ = self.command([self.restic, '--repo', str(self.snapshots), '--insecure-no-password',
-                                  'backup', 'data', 'config', 'scripts', 'README.md',
-                                  '--tag', tag, '--tag', f'run-{self.run_id}'], visible=True, cwd=self.base)
+        status, output = self.command([self.restic, '--repo', str(self.snapshots), '--insecure-no-password',
+                                       'backup', 'data', 'config', 'scripts', 'README.md', *self.parent_args(),
+                                       '--tag', tag, '--tag', f'run-{self.run_id}'],
+                                      visible=True, cwd=self.base, capture=True)
+        self.record_snapshot_outcome(tag, status == 0)
+        self.remember_parent(output if status == 0 else '')
         if tag == 'post-errors':
             self.error_snapshot_completed = status == 0
         return status == 0
+
+    def parent_args(self):
+        # Without --parent, restic reads every snapshot file to find the latest
+        # one; with keep-all retention that cost grows with every run.
+        try:
+            parent = (self.config / 'restic-parent').read_text().strip()
+        except OSError:
+            return []
+        if re.fullmatch(r'[0-9a-f]{64}', parent) and (self.snapshots / 'snapshots' / parent).is_file():
+            return ['--parent', parent]
+        return []
+
+    def remember_parent(self, output):
+        """Record the snapshot just saved as the next parent; forget it after a
+        failure so a bad parent cannot fail every later snapshot."""
+        path = self.config / 'restic-parent'
+        try:
+            match = re.search(r'^snapshot ([0-9a-f]{8,64}) saved$', output, re.M)
+            names = ([name for name in os.listdir(self.snapshots / 'snapshots') if name.startswith(match[1])]
+                     if match else [])
+            if len(names) == 1 and re.fullmatch(r'[0-9a-f]{64}', names[0]):
+                temporary = path.with_name('.restic-parent.tmp')
+                temporary.write_text(names[0] + '\n')
+                os.replace(temporary, path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as error:
+            self.log(f'WARNING unable to record restic parent snapshot: {error}')
 
     def cleanup_owner(self, owner):
         """Keep failed cleanup pending, even when logging or Git is unavailable."""
@@ -272,10 +478,19 @@ class Scheduler:
     def discover(self, owners):
         repositories = {}
         failed = 0
+        # Local copies absent from discovery are always preserved. Warn when one
+        # disappears and then once a day, not on every ten-minute pass.
+        absent_path = self.config / 'absent-repositories.tsv'
+        try:
+            absent = read_tsv(absent_path)
+        except (OSError, ValueError, csv.Error) as error:
+            self.log(f'WARNING ignoring unreadable {absent_path.name}: {error}')
+            absent = {}
+        recorded = dict(absent)
         for owner, organization in owners.items():
             endpoint = f'/orgs/{owner}/repos?type=all&per_page=100' if organization else '/user/repos?affiliation=owner&per_page=100'
-            status, output = self.command([self.gh, 'api', '--paginate', endpoint, '--jq',
-                                           '.[] | [.name, .size, (.pushed_at // ""), (.updated_at // "")] | @tsv'])
+            status, output = self.gh_read('api', '--paginate', endpoint, '--jq',
+                                          '.[] | [.name, .size, (.pushed_at // ""), (.updated_at // "")] | @tsv')
             discovered = {}
             for line in output.splitlines():
                 fields = line.split('\t')
@@ -294,10 +509,54 @@ class Scheduler:
             repositories.update(discovered)
             self.log(f'Discovered {len(discovered)} repositories for {owner} (Git size {sum(r["size"] for r in discovered.values()) // 1024} MiB)')
             local = self.data / owner / 'repositories'
-            if local.exists():
-                for path in local.iterdir():
-                    if path.is_dir() and (owner, path.name) not in discovered:
-                        self.log(f'WARNING preserving local repository absent from current discovery: {owner}/{path.name}')
+            missing = ({(owner, path.name) for path in local.iterdir()
+                        if path.is_dir() and (owner, path.name) not in discovered} if local.exists() else set())
+            for key in sorted(missing):
+                row = absent.get(key, {})
+                warned = parse_utc(row.get('last_warning_utc'))
+                if warned and (self.clock - warned).total_seconds() < ABSENT_WARNING_SECONDS:
+                    continue
+                since = row.get('absent_since_utc') or utc_text(self.clock)
+                absent[key] = {'owner': owner, 'repository': key[1], 'absent_since_utc': since,
+                               'last_warning_utc': utc_text(self.clock)}
+                self.log(f'WARNING preserving local repository absent from discovery since {since} '
+                         f'(repeated daily): {owner}/{key[1]}')
+            for key in sorted(k for k in absent if k[0] == owner and k not in missing):
+                del absent[key]
+                self.log(f'Repository no longer absent from discovery (or local copy removed): {owner}/{key[1]}')
+        # Discover collaborator and organization memberships separately so each
+        # repository retains its real owner and private user repositories do not
+        # depend on the public /users/{owner}/repos endpoint.
+        status, output = self.gh_read('api', '--paginate',
+            '/user/repos?affiliation=collaborator,organization_member&per_page=100', '--jq',
+            '.[] | [.owner.login, .owner.type, .name, .size, (.pushed_at // ""), (.updated_at // "")] | @tsv')
+        accessible = {}
+        additional_owners = {}
+        for line in output.splitlines():
+            fields = line.split('\t')
+            if (len(fields) != 6 or not OWNER.fullmatch(fields[0])
+                    or fields[1] not in ('User', 'Organization')
+                    or not REPOSITORY.fullmatch(fields[2]) or fields[2] in ('.', '..')
+                    or not re.fullmatch(r'[0-9]+', fields[3])
+                    or any(value and parse_utc(value) is None for value in fields[4:])):
+                status = 1
+                break
+            owner, kind, name, size, pushed, updated = fields
+            accessible[(owner, name)] = {'owner': owner, 'repository': name,
+                'size': int(size), 'pushed_at': pushed, 'updated_at': updated}
+            additional_owners[owner] = kind == 'Organization'
+        if status:
+            failed += 1
+            self.log('ERROR unable to discover accessible repositories; preserving existing local data')
+        else:
+            repositories.update(accessible)
+            owners.update(additional_owners)
+            self.log(f'Discovered {len(accessible)} collaborator/organization-accessible repositories')
+        if absent != recorded and not self.dry_run:
+            try:
+                atomic_tsv(absent_path, ABSENT_HEADER, [absent[k] for k in sorted(absent)])
+            except (OSError, ValueError) as error:
+                self.log(f'WARNING unable to record {absent_path.name}: {error}')
         return repositories, failed
 
     def run(self):
@@ -309,15 +568,25 @@ class Scheduler:
                            os.environ.get('GIT_LFS_BIN', '/usr/bin/git-lfs')):
             if not os.access(executable, os.X_OK):
                 raise Abort(10, f'Required executable is missing: {executable}')
-        status, _ = self.command([self.gh, 'auth', 'status', '--hostname', 'github.com'])
+        if self.backup == str(self.base / 'venv/bin/github-backup'):
+            status, _ = self.command([str(self.base / 'venv/bin/python'), '-B',
+                                      str(self.base / 'scripts/github_backup_launcher.py'), '--check'])
+            if status:
+                raise Abort(10, 'HTTP timeout patch missing or maintained overlay unavailable; package/interface requires review')
+        status, _ = self.gh_read('auth', 'status', '--hostname', 'github.com')
         if status:
             raise Abort(11, 'GitHub CLI is not authenticated; run gh auth login --hostname github.com --git-protocol https --web')
-        status, owner = self.command([self.gh, 'api', 'user', '--jq', '.login'])
+        status, owner = self.gh_read('api', 'user', '--jq', '.login')
         owner = owner.strip()
         if status or not OWNER.fullmatch(owner):
             raise Abort(12, 'Could not detect a valid authenticated GitHub owner')
         self.log(f'Authenticated GitHub owner: {owner}')
         self.options = self.settings()
+        self.budget = WindowBudget(self.config / 'api-budget.json', self.options['API_HOURLY_BUDGET'],
+                                   self.options['API_RESERVE'], readonly=self.dry_run)
+        if not self.dry_run:
+            # The github-backup launcher enforces the same window budget per request.
+            os.environ[BUDGET_ENV] = self.budget.env()
         disk = shutil.disk_usage(self.base)
         free_percent = disk.free * 100 // disk.total
         self.log(f'Filesystem: {disk.free // 1048576} MiB available ({free_percent}% free)')
@@ -325,6 +594,7 @@ class Scheduler:
             raise Abort(14, f'Free space below {self.options["LOW_FREE_PERCENT"]}% threshold; refusing growth')
         ratings = self.ratings()
         overrides = read_overrides(self.base)
+        self.authenticated_owner = owner
         owners = {owner: False}
         owner_file = self.config / 'owners.conf'
         if owner_file.exists():
@@ -339,11 +609,23 @@ class Scheduler:
         repositories, failed = self.discover(owners)
         state = read_tsv(self.config / 'repository-state.tsv')
         inventory = read_tsv(self.config / 'repository-inventory.tsv')
+        progress = self.optional_tsv('full-refresh-progress.tsv')
+        costs = self.optional_tsv('repository-cost.tsv')
         full_marker = self.config / 'last-full-success'
-        full = (self.force_full or not full_marker.exists()
-                or self.clock.timestamp() - full_marker.stat().st_mtime >= self.options['FULL_REFRESH_DAYS'] * 86400)
+        cycle_start = full_marker.stat().st_mtime if full_marker.exists() else None
+        full = (self.force_full or cycle_start is None
+                or self.clock.timestamp() - cycle_start >= self.options['FULL_REFRESH_DAYS'] * 86400)
+
+        def refreshed(key):
+            # Only refreshes newer than the previous cycle's marker count.
+            stamp = parse_utc(progress.get(key, {}).get('full_refresh_utc'))
+            return stamp is not None and (cycle_start is None or stamp.timestamp() > cycle_start)
+
         mode = 'full' if full else 'incremental'
         self.log(f'Backup mode: {mode}')
+        if full:
+            self.log(f'Full refresh progress: {sum(map(refreshed, repositories))}/{len(repositories)} '
+                     'repositories refreshed this cycle')
         due = []
         for key, repo in repositories.items():
             rating = max(ratings.get(key, 1), overrides.get(key, 1))
@@ -353,38 +635,64 @@ class Scheduler:
                           or parse_utc(repo[field]) > parse_utc(previous[field])) for field in ('pushed_at', 'updated_at'))
             promoted = key not in inventory or last is None or changed
             effective = 10 if promoted else rating
-            overdue = (self.clock - last).total_seconds() - INTERVALS[effective] if last else float('inf')
-            is_due = full or promoted or overdue >= 0
-            self.log(f'Rating {key[0]}/{key[1]} rating={rating} effective={effective} due={str(is_due).lower()} reason={"new/changed" if promoted else "interval"}')
+            elapsed = (self.clock - last).total_seconds() if last else float('inf')
+            needs_full = full and not refreshed(key)
+            # A pending full refresh replaces the repository's next pass; before
+            # that pass is due it only uses budget no overdue repository needs.
+            is_due = needs_full or promoted or elapsed >= INTERVALS[effective]
+            self.log(f'Rating {key[0]}/{key[1]} rating={rating} effective={effective} due={str(is_due).lower()} '
+                     f'reason={"new/changed" if promoted else "interval"} pass={"full" if needs_full else "incremental"}')
             if is_due:
-                due.append((key, effective, overdue))
-        due.sort(key=lambda item: (-item[1], -item[2], item[0]))
-        quota = self.quota()
-        reserve, overhead, per_repo = (self.options[k] for k in ('API_RESERVE', 'API_PASS_COST', 'API_REPOSITORY_COST'))
-        capacity = max(0, (quota - reserve - overhead) // per_repo)
-        if full and (len(due) > capacity or failed):
-            self.log(f'Defer whole full refresh: repositories={len(due)} cost={overhead + per_repo * len(due)} quota={quota} discovery_failures={failed}')
-            selected = []
+                due.append({'key': key, 'full': needs_full, 'urgency': elapsed / INTERVALS[effective],
+                            'cost': self.estimate(costs, key, needs_full)})
+        # Most overdue relative to its own interval first. When the hourly
+        # budget is below demand, every interval stretches alike; none starves.
+        due.sort(key=lambda item: (-item['urgency'], item['key']))
+        remaining, reset, left = self.quota()
+        overhead, hourly = self.options['API_PASS_COST'], self.options['API_HOURLY_BUDGET']
+        selected, planned = [], overhead
+        if full and failed:
+            self.log(f'Defer whole full-refresh pass: incomplete inventory, discovery_failures={failed}')
         else:
-            selected = due[:capacity]
-        selected_keys = {item[0] for item in selected}
-        for key, _, _ in due:
-            if key not in selected_keys:
-                self.log(f'Defer {key[0]}/{key[1]}: quota reserve or incomplete full inventory')
-        self.log(f'Plan due={len(due)} selected={len(selected)} cost={overhead + per_repo * len(selected)} deferrals={len(due)-len(selected)} quota={quota}')
+            for item in due:
+                if planned + item['cost'] <= left:
+                    selected.append(item)
+                    planned += item['cost']
+                elif not selected and item['cost'] > hourly - overhead and left > overhead:
+                    # More than any window allows: run it alone once it is the
+                    # most urgent. The launcher pauses it across windows.
+                    selected.append(item)
+                    planned += item['cost']
+                    break
+        selected_keys = {item['key'] for item in selected}
+        for item in due:
+            if item['key'] not in selected_keys:
+                self.log(f'Defer {item["key"][0]}/{item["key"][1]}: hourly API budget, quota reserve or incomplete full inventory')
+        self.log(f'Plan due={len(due)} selected={len(selected)} cost={planned} deferrals={len(due)-len(selected)} '
+                 f'quota={remaining} budget_left={left}')
         if self.dry_run:
             return 1 if failed else 0
         if not selected:
-            status = 'errors' if failed else ('deferred' if due else 'no-op')
+            previous = self.config / 'completed-run.json'
+            retry_snapshot = (self.config / 'snapshot-retry-required').exists()
+            if previous.exists():
+                retry_snapshot = retry_snapshot or json.loads(previous.read_text()).get('snapshot_ok') is False
+            if retry_snapshot:
+                self.log('Retrying previous failed snapshot on quiet run; credential safety gate remains mandatory')
+                self.result_values = (mode, len(repositories), 0, failed, len(due))
+                if not self.snapshot('post-errors'):
+                    self.write_result('errors', mode, len(repositories), 0, failed + 1, len(due))
+                    return 1
+            status = 'errors'  if failed else ('deferred' if due else 'no-op')
             self.write_result(status, mode, len(repositories), 0, failed, len(due))
             return 1 if failed else 0
         initial = not (self.config / 'first-backup-complete').exists()
         new_keys = [key for key in selected_keys if not (self.data / key[0] / 'repositories' / key[1] / 'repository').is_dir()]
         if initial or new_keys:
             estimate = sum(repositories[key]['size'] for key in (repositories if initial else new_keys)) * 2048
-            remaining = disk.free - estimate
-            self.log(f'Initial known-size estimate: at least {estimate // 1048576} MiB for live mirrors and restic; projected remaining={remaining // 1048576} MiB; LFS/assets/attachments/metadata additional')
-            if remaining < disk.total * self.options['LOW_FREE_PERCENT'] // 100 and not self.options['ALLOW_LOW_SPACE']:
+            projected = disk.free - estimate
+            self.log(f'Initial known-size estimate: at least {estimate // 1048576} MiB for live mirrors and restic; projected remaining={projected // 1048576} MiB; LFS/assets/attachments/metadata additional')
+            if projected < disk.total * self.options['LOW_FREE_PERCENT'] // 100 and not self.options['ALLOW_LOW_SPACE']:
                 raise Abort(15, 'Known initial size would cross the free-space threshold; no repository data updated')
         self.log('Creating mandatory pre-update restic snapshot')
         if not self.snapshot('pre-update'):
@@ -394,16 +702,26 @@ class Scheduler:
         # if any of those operations escape or fail before finalization completes.
         self.needs_error_snapshot = True
         self.result_values = (mode, len(repositories), 0, failed, len(due) - len(selected))
-        batches = {}
-        for key, _, _ in selected:
-            batches.setdefault(key[0], []).append(key)
+        # One github-backup invocation per owner and pass kind, split so each
+        # chunk fits one window's budget; the quota is rechecked between chunks.
+        chunks = []
+        for item in selected:
+            group = (item['key'][0], item['full'])
+            chunk = next((c for c in chunks if c['group'] == group and c['cost'] + item['cost'] <= hourly), None)
+            if chunk is None:
+                chunk = {'group': group, 'keys': [], 'cost': 0}
+                chunks.append(chunk)
+            chunk['keys'].append(item['key'])
+            chunk['cost'] += item['cost']
         succeeded = 0
         deferred = len(due) - len(selected)
-        budget = quota - reserve - overhead
-        for owner, keys in batches.items():
-            if len(keys) * per_repo > budget:
+        halted = False
+        for chunk in chunks:
+            (owner, chunk_full), keys = chunk['group'], chunk['keys']
+            alone = len(keys) == 1 and chunk['cost'] > hourly - overhead
+            if left <= 0 or (chunk['cost'] > left and not alone):
                 deferred += len(keys)
-                self.log(f'Defer owner batch {owner}: cost={len(keys)*per_repo} remaining budget={budget}')
+                self.log(f'Defer {owner} chunk: repositories={len(keys)} cost={chunk["cost"]} budget_left={left}')
                 continue
             pattern = '^(?:' + '|'.join(re.escape(key[1]) for key in sorted(keys)) + ')$'
             output = self.data / owner
@@ -412,57 +730,89 @@ class Scheduler:
                     '--name-regex', pattern]
             if owners[owner]:
                 args.append('--organization')
-            if not full:
+            if not chunk_full:
                 args.append('--incremental')
-            self.log(f'Updating {owner}: repositories={len(keys)} name-regex={pattern}')
+            self.log(f'Updating {owner}: pass={"full" if chunk_full else "incremental"} repositories={len(keys)} '
+                     f'estimated_requests={chunk["cost"]} name-regex={pattern}')
             self.pending_sanitization.add(owner)
+            before = (remaining, reset)
+            outputs = []
             try:
-                status, _ = self.command(args, visible=True, detect_incomplete=True)
+                if owner.casefold() != self.authenticated_owner.casefold() and not owners[owner]:
+                    # Explicit repository requests also support private repositories
+                    # belonging to another user. Keep all-or-retry batch semantics.
+                    status = 0
+                    for key in keys:
+                        result, text = self.command(args + ['--repository', f'{owner}/{key[1]}'],
+                                                    visible=True, detect_incomplete=True, capture=True)
+                        outputs.append(text)
+                        status = status or result
+                else:
+                    status, text = self.command(args, visible=True, detect_incomplete=True, capture=True)
+                    outputs.append(text)
             except OSError as error:
                 status = 1
                 self.log(f'ERROR could not run backup for {owner}: {error}')
             sanitized = self.cleanup_owner(owner)
+            counts = count_requests('\n'.join(outputs))
             if status == 0 and sanitized:
                 # Commit only after success, but schedule from this pass's start.
-                # Completion-time scheduling misses the next five-minute tick.
+                # Completion-time scheduling misses the next timer tick.
                 completed = utc_text(self.clock)
                 for key in keys:
                     state[key] = {'owner': key[0], 'repository': key[1], 'last_success_utc': completed}
                     inventory[key] = {field: repositories[key][field] for field in INVENTORY_HEADER}
+                    if chunk_full:
+                        progress[key] = {'owner': key[0], 'repository': key[1], 'full_refresh_utc': completed}
                 # If the later inventory replacement fails, stale inventory
                 # promotes a safe retry instead of hiding remote changes.
                 try:
                     atomic_tsv(self.config / 'repository-state.tsv', STATE_HEADER, [state[k] for k in sorted(state)])
                     atomic_tsv(self.config / 'repository-inventory.tsv', INVENTORY_HEADER, [inventory[k] for k in sorted(inventory)])
+                    if chunk_full:
+                        atomic_tsv(self.config / 'full-refresh-progress.tsv', PROGRESS_HEADER,
+                                   [progress[k] for k in sorted(progress)])
                 except (OSError, ValueError) as error:
                     failed += 1
                     self.log(f'ERROR unable to persist successful owner state for {owner}: {error}')
                     # Further writes cannot be trusted; still create a post snapshot.
-                    budget = 0
+                    halted = True
                 else:
                     succeeded += 1
                     self.log(f'Owner completed: {owner}')
+                    self.record_costs(costs, keys, counts, chunk_full)
             else:
                 failed += 1
                 self.log(f'ERROR owner backup failed or is incomplete: {owner}; entire batch remains due for retry')
                 if not sanitized:
                     self.log(f'ERROR credential-bearing Git remote remained after sanitizing {owner}')
-            budget -= len(keys) * per_repo
             self.result_values = (mode, len(repositories), succeeded, failed, deferred)
             try:
-                # Never increase the original projection mid-pass.
-                budget = min(budget, self.quota() - reserve)
+                remaining, reset, current = self.quota()
             except Abort as error:
                 self.log(error)
-                budget = 0
+                left = 0
                 failed += 1
+            else:
+                left = 0 if halted else current
+                used = (f'{before[0] - remaining}' if abs(reset - before[1]) <= SAME_WINDOW_SECONDS
+                        else 'unknown (window reset)')
+                self.log(f'Measured {owner} chunk: REST requests used by remaining={used} '
+                         f'attributed_to_repositories={sum(counts.values())}')
+        cycle_complete = full and not failed and all(map(refreshed, repositories))
+        if full:
+            self.log(f'Full refresh progress: {sum(map(refreshed, repositories))}/{len(repositories)} '
+                     'repositories refreshed this cycle')
         status = 'errors' if failed else ('deferred' if deferred else 'success')
         post_tag = 'post-errors' if failed else 'post-success'
         self.write_result(status, mode, len(repositories), succeeded, failed, deferred)
         self.log(f'Creating post-run restic snapshot tagged {post_tag}')
         post_ok = self.snapshot(post_tag)
-        if not failed and not deferred and post_ok:
-            for name in ('first-backup-complete', 'last-full-success') if full else ('first-backup-complete',):
+        if not failed and post_ok:
+            # A full cycle ends once every repository has been refreshed in it,
+            # even when other repositories' incremental passes were deferred.
+            names = (('first-backup-complete',) if not deferred else ()) + (('last-full-success',) if cycle_complete else ())
+            for name in names:
                 path = self.config / name
                 path.touch()
                 os.utime(path, (self.clock.timestamp(), self.clock.timestamp()))
@@ -471,7 +821,27 @@ class Scheduler:
             self.needs_error_snapshot = False
         return 1 if failed or not post_ok else 0
 
+    def record_costs(self, costs, keys, counts, full):
+        """Remember each repository's measured REST requests for planning."""
+        field = 'full_requests' if full else 'incremental_requests'
+        measured = 0
+        for key in keys:
+            used = counts.get((key[0].casefold(), key[1].casefold()))
+            if used:
+                row = costs.setdefault(key, {'owner': key[0], 'repository': key[1],
+                                             'full_requests': '', 'incremental_requests': ''})
+                row[field] = str(used)
+                measured += 1
+        if not measured:
+            self.log('WARNING no REST requests attributed to repositories; planning keeps previous estimates')
+            return
+        try:
+            atomic_tsv(self.config / 'repository-cost.tsv', COST_HEADER, [costs[k] for k in sorted(costs)])
+        except (OSError, ValueError) as error:
+            self.log(f'WARNING unable to record repository-cost.tsv: {error}')
+
     def write_result(self, status, mode, discovered, succeeded, failed, deferred):
+        self.last_status = status
         self.result_values = (mode, discovered, succeeded, failed, deferred)
         values = {'RUN_ID': self.run_id, 'FINISHED_UTC': utc_text(datetime.now(timezone.utc)),
                   'STATUS': status, 'MODE': mode, 'DISCOVERED_REPOSITORIES': discovered,
@@ -519,24 +889,69 @@ def main(argv=None):
         parser.error('--clock must be a timezone-aware ISO-8601 timestamp')
     os.umask(0o077)
     scheduler = Scheduler(args)
+    acquired = False
+    code = 1
+    previous_handlers = {}
+    recovering = False
+    def deadline(signum, frame):
+        nonlocal recovering
+        if recovering and signum == signal.SIGTERM:
+            return  # Repeated watchdog TERM must not interrupt cleanup.
+        if recovering:
+            # A second finite alarm is the last-resort cleanup bound. Never
+            # fabricate a completed/success marker after a forced exit.
+            os.write(2, b'ERROR coordinator cleanup deadline exhausted; no success recorded\n')
+            os._exit(124)
+        recovering = True
+        signal.alarm(CLEANUP_SECONDS)
+        raise Deadline('Coordinator ceiling/recovery signal reached; sanitizing and finalizing errors')
     try:
         with backup_lock(args.base, args.dry_run):
+            acquired = True
+            for signum in (signal.SIGALRM, signal.SIGTERM):
+                previous_handlers[signum] = signal.signal(signum, deadline)
+            signal.alarm(COORDINATOR_SECONDS)
             try:
-                return scheduler.run()
+                code = scheduler.run()
+                return code
             finally:
                 # Finalize while still holding the shared backup/rating lock.
                 if scheduler.needs_error_snapshot:
                     scheduler.finalize_error()
     except BlockingIOError:
-        print('ERROR another backup or rating run holds .backup.lock', file=sys.stderr)
+        print('SKIP another backup or rating run holds .backup.lock', file=sys.stderr)
         return 75
-    except Abort as error:
+    except (Abort, Deadline) as error:
         scheduler.log(f'ERROR {error}')
-        return error.code
+        code = error.code
+        return code
     except Exception as error:
         scheduler.log(f'ERROR {error}')
         return 1
     finally:
+        if acquired:
+            signal.alarm(0)
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
+            if not args.dry_run:
+                # Written only after the coordinator's cleanup/finalization
+                # finishes, unlike last-result (written before post snapshot).
+                values = {'run_id': scheduler.run_id, 'finished_epoch': time.time(),
+                          'finished_utc': utc_text(datetime.now(timezone.utc)),
+                          'exit_code': code, 'status': scheduler.last_status if code == 0 else 'errors',
+                          'snapshot_ok': scheduler.snapshot_ok,
+                          'cleanup_ok': not scheduler.pending_sanitization}
+                temporary = None
+                try:
+                    with tempfile.NamedTemporaryFile('w', dir=scheduler.config, prefix='.completed-', delete=False) as stream:
+                        temporary = Path(stream.name)
+                        os.fchmod(stream.fileno(), 0o600)
+                        json.dump(values, stream); stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
+                    os.replace(temporary, scheduler.config / 'completed-run.json')
+                except OSError:
+                    print('ERROR completed-run marker write failed', file=sys.stderr)
+                finally:
+                    if temporary is not None and temporary.exists(): temporary.unlink()
         if scheduler.log_stream:
             scheduler.log_stream.close()
 

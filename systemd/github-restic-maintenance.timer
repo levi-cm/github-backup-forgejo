@@ -1,0 +1,11 @@
+[Unit]
+Description=Check and compact the local restic repository weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 03:25:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=github-restic-maintenance.service
+
+[Install]
+WantedBy=timers.target
