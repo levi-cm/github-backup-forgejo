@@ -102,7 +102,7 @@ class HealthTests(unittest.TestCase):
 
  def test_transient_failure_eventually_runs_without_resetting_lock(self):
   inode=(self.base/'.backup.lock').stat().st_ino
-  self.completed(self.now-3600,'errors',1);self.system.records['github-backup.service']['Result']='exit-code'
+  self.completed(self.now-health.BACKUP_OVERDUE-600,'errors',1);self.system.records['github-backup.service']['Result']='exit-code'
   self.system.fail=True;self.check();self.now+=600;self.check()
   self.assertEqual(len(self.system.actions),1)
   self.now+=1800;self.system.fail=False;self.check();self.now+=600;a=self.check()
@@ -120,6 +120,13 @@ class HealthTests(unittest.TestCase):
   a=self.check(boot_age=100)
   self.assertEqual(a['status'],'grace');self.assertEqual(self.system.actions,[])
   self.now+=3600;a=self.check(boot_age=3600)
+  self.assertIn('backup-overdue',a['issues'])
+ def test_hourly_timer_gap_is_not_overdue(self):
+  # The backup timer is hourly: the gap between two runs is not staleness.
+  self.completed(self.now-4200)
+  a=self.check()
+  self.assertNotIn('backup-overdue',a['issues']);self.assertEqual(self.system.actions,[])
+  self.now+=health.BACKUP_OVERDUE;a=self.check()
   self.assertIn('backup-overdue',a['issues'])
  def test_long_running_backup_is_not_stale(self):
   self.completed(self.now-20000)

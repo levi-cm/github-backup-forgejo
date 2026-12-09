@@ -19,6 +19,8 @@ TIMERS = ('github-backup.timer','github-forgejo-sync.timer','github-backup-ratin
 BACKUP = 'github-backup.service'
 SYNC = 'github-forgejo-sync.service'
 GRACE = 1800
+# The backup timer is hourly: tolerate one missed tick before calling it overdue.
+BACKUP_OVERDUE = 2*3600+GRACE
 COOLDOWN = 1800
 WINDOW = 21600
 MAX_RECOVERIES = 3
@@ -196,7 +198,7 @@ def check(base,system,now=None,boot_age=None,protector=None):
         finished=0;issues.append('completed-marker-invalid')
     backup_active=active(jobs[BACKUP]);sync_active=active(jobs[SYNC])
     if not backup_active and not in_grace:
-        if now-finished>GRACE:issues.append('backup-overdue')
+        if now-finished>BACKUP_OVERDUE:issues.append('backup-overdue')
         if completed.get('exit_code',0) not in (0,75) or jobs[BACKUP].get('Result') not in ('success',None):issues.append('backup-failed')
     if completed.get('snapshot_ok') is False or (base/'config/snapshot-retry-required').exists():issues.append('snapshot-failed')
     if completed.get('cleanup_ok') is False:issues.append('cleanup-failed')

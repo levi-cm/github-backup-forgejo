@@ -50,7 +50,8 @@ if kind == 'gh':
         index = int(counter.read_text()) if counter.exists() else 0
         counter.write_text(str(index+1))
         quotas = control.get('quotas', [5000])
-        print(str(quotas[min(index, len(quotas)-1)])+'\t1790000000')
+        resets = control.get('resets', [1790000000])
+        print(str(quotas[min(index, len(quotas)-1)])+'\t'+str(resets[min(index, len(resets)-1)]))
     else:
         endpoint = next(a for a in args if '/repos?' in a)
         if 'affiliation=collaborator' in endpoint:
@@ -97,6 +98,13 @@ elif kind == 'github-backup':
         subprocess.run(['git','init','--bare','-q',str(mirror)],check=True)
         token = 'ghp_'+'TESTCREDENTIAL123'
         subprocess.run(['git',f'--git-dir={mirror}','config','remote.origin.url',f'https://{token}:x-oauth-basic@github.com/{owner}/{repo[0]}.git'],check=True)
+        for number in range(control.get('requests', {}).get(repo[0], 0)):
+            # Paginated follow-ups use /repositories/{id}/ URLs.
+            path = f'repos/{owner}/{repo[0]}/issues' if number % 2 == 0 else 'repositories/7/issues?page=2'
+            print('2026-09-08T12:00:00.000: Requesting https://api.github.com/'+path)
+    if control.get('requests'):
+        print('2026-09-08T12:00:00.000: Requesting https://api.github.com/user/repos?per_page=100')
+        print('2026-09-08T12:00:00.000: Requesting https://api.github.com/graphql (cross-references)')
     if control.get('leak_token'): print('failure token='+'ghp_'+'TESTCREDENTIAL123')
     if control.get('warning'): print('2026-09-08T12:00:00.000: '+control['warning'])
     if control.get('fail_state_write'):
@@ -437,15 +445,18 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertEqual(set(self.selected()), {('alice','new'),('alice','push'),('alice','metadata')})
 
-    def test_quota_prioritizes_rating_then_longest_overdue_and_keeps_reserve(self):
+    def test_quota_prioritizes_most_overdue_relative_to_interval_and_keeps_reserve(self):
+        # Urgency is elapsed time over the repository's own interval, so a cold
+        # repository twice overdue beats a hot one that just became due: under a
+        # budget below demand no rating starves.
         self.control['repos']['alice'] = [[n,1,OLD,OLD] for n in ('cold','hot','older','newer')]
         self.seed([('alice','cold',1,99999),('alice','hot',10,600),('alice','older',9,1600),('alice','newer',9,1400)])
         self.control['quotas'] = [1550]  # 1550 - 20 - 2*15 == 1500
         result = self.run_backup()
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
-        self.assertEqual(set(self.selected()), {('alice','hot'),('alice','older')})
+        self.assertEqual(set(self.selected()), {('alice','cold'),('alice','older')})
         self.assertIn('defer', result.stdout.lower())
-        self.assertEqual(next(r for r in self.state('repository-state.tsv') if r['repository']=='cold')['last_success_utc'], '2026-09-07T08:13:21Z')
+        self.assertEqual(next(r for r in self.state('repository-state.tsv') if r['repository']=='hot')['last_success_utc'], '2026-09-08T11:50:00Z')
 
     def test_exact_escaped_regex_and_complete_backup_flags(self):
         self.control['repos']['alice'] = [[n,1,OLD,OLD] for n in ('lib.py','libXpy','other','lib.py-extra')]
@@ -523,19 +534,131 @@ class SchedulerTests(unittest.TestCase):
         self.run_backup()
         self.assertIn(('org','later'),self.selected())
 
-    def test_full_refresh_is_all_or_deferred_whole_and_nonincremental(self):
-        self.control['repos']['alice'].append(['second',1,OLD,OLD])
-        self.control['quotas'] = [1549]
-        result = self.run_backup('--full')
-        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertEqual(self.calls('github-backup'), [])
-        self.assertEqual(self.calls('restic'), [])
-        self.assertIn('defer',result.stdout.lower())
-        self.control['quotas'] = [1550]
-        result = self.run_backup('--full')
+    def test_deferred_owner_resumes_full_refresh_without_redoing_completed_owner(self):
+        (self.base/'config/owners.conf').write_text('org\n')
+        self.control['repos'] = {'alice':[['demo',1,OLD,OLD],['second',1,OLD,OLD]],'org':[['later',1,OLD,OLD]]}
+        self.seed([('alice','demo',1,0),('alice','second',1,0),('org','later',1,0)])
+        marker = self.base/'config/last-full-success'
+        os.utime(marker,(CLOCK.timestamp()-604800,CLOCK.timestamp()-604800))
+        before = marker.stat().st_mtime_ns
+        # The first chunk uses this window's budget; the recheck defers org.
+        self.control['quotas'] = [5000,4500]
+        result = self.run_backup()
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertEqual(set(self.selected()), {('alice','demo'),('alice','second')})
         self.assertNotIn('--incremental',self.calls('github-backup')[0])
+        self.assertIn('STATUS=deferred\n',(self.base/'config/last-result.env').read_text())
+        self.assertEqual(marker.stat().st_mtime_ns,before)
+        self.assertEqual({(r['owner'],r['repository']) for r in self.state('full-refresh-progress.tsv')},
+                         {('alice','demo'),('alice','second')})
+        # A later run in a new window refreshes only org, then ends the cycle.
+        (self.fixture/'calls.jsonl').unlink()
+        (self.fixture/'quota-counter').unlink()
+        self.control.update(quotas=[5000], resets=[1790003600])
+        result = self.run_backup()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(self.selected(), [('org','later')])
+        self.assertNotIn('--incremental',self.calls('github-backup')[0])
+        self.assertEqual(marker.stat().st_mtime,int(CLOCK.timestamp()))
+        self.assertIn('STATUS=success\n',(self.base/'config/last-result.env').read_text())
+        # The next cycle needs every repository again.
+        self.assertIn('Backup mode: incremental',self.run_backup().stdout)
+
+    def test_hourly_budget_stops_before_overshoot_and_holds_across_runs_in_window(self):
+        (self.base/'config/settings.conf').write_text('API_RESERVE=100\nAPI_HOURLY_BUDGET=500\n')
+        (self.base/'config/owners.conf').write_text('org\n')
+        self.control['repos'] = {'alice':[['first',1,STAMP,OLD]],'org':[['later',1,STAMP,OLD]]}
+        self.seed([('alice','first',1,120),('org','later',1,60)])
+        # 490 requests measured after the first chunk: 10 left < next estimate 15.
+        self.control['quotas'] = [5000,4510]
+        result = self.run_backup()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(self.selected(), [('alice','first')])
+        self.assertIn('used by remaining=490',result.stdout)
+        # Same window, later run: the window start persists, so nothing runs.
+        (self.fixture/'quota-counter').unlink()
+        self.control['quotas'] = [4505]
+        result = self.run_backup()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(self.selected(), [('alice','first')])
+        self.assertIn('budget_left=5',result.stdout)
+        # A new window brings a new budget.
+        (self.fixture/'quota-counter').unlink()
+        self.control.update(quotas=[4800], resets=[1790003600])
+        result = self.run_backup()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertIn(('org','later'), self.selected())
+
+    def test_launcher_receives_window_budget(self):
+        self.seed([('alice','demo',10,600)])
+        (self.base/'config/settings.conf').write_text('API_RESERVE=2500\nAPI_HOURLY_BUDGET=400\n')
+        (self.fixture/'control.json').write_text(json.dumps(self.control))
+        seen = []
+        original = backup_scheduler.Scheduler.command
+        def spy(instance,args,**kwargs):
+            if args[0] == instance.backup:
+                seen.append(os.environ.get('GITHUB_BACKUP_API_BUDGET'))
+            return original(instance,args,**kwargs)
+        with mock.patch.dict(os.environ,self.env), mock.patch.object(backup_scheduler.Scheduler,'command',spy), redirect_stdout(io.StringIO()):
+            status = backup_scheduler.main(['--base',str(self.base),'--clock',STAMP])
+        self.assertEqual(status,0)
+        self.assertEqual(seen,[f'{self.base}/config/api-budget.json:400:2500'])
+        window = json.loads((self.base/'config/api-budget.json').read_text())
+        self.assertEqual(window,{'reset':1790000000,'start':5000})
+
+    def test_measured_requests_replace_estimates_for_planning(self):
+        self.control['repos']['alice'] = [['demo',1,OLD,OLD],['heavy',1,OLD,OLD]]
+        self.seed([('alice','demo',10,600),('alice','heavy',10,600)])
+        self.control['requests'] = {'demo': 7, 'heavy': 300}
+        result = self.run_backup()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        costs = {r['repository']: r for r in self.state('repository-cost.tsv')}
+        self.assertEqual(costs['demo']['incremental_requests'],'7')
+        self.assertEqual(costs['heavy']['incremental_requests'],'300')
+        self.assertEqual(costs['demo']['full_requests'],'')
+        # Next window: 20 overhead + 300 + 7 does not fit 300, so only demo runs
+        # although heavy is just as urgent.
+        (self.fixture/'calls.jsonl').unlink()
+        (self.fixture/'quota-counter').unlink()
+        self.control.update(quotas=[4800], resets=[1790003600])
+        (self.base/'config/settings.conf').write_text('API_RESERVE=100\nAPI_HOURLY_BUDGET=300\n')
+        self.seed([('alice','demo',10,600),('alice','heavy',10,600)])
+        result = self.run_backup()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(self.selected(), [('alice','demo')])
+        self.assertIn('cost=27',result.stdout)
+
+    def test_repository_larger_than_any_window_runs_alone_when_most_urgent(self):
+        self.control['repos']['alice'] = [['huge',1,OLD,OLD],['small',1,OLD,OLD]]
+        self.tsv('repository-cost.tsv',['owner','repository','full_requests','incremental_requests'],
+                 [('alice','huge','1300','5'),('alice','small','10','5')])
+        marker = self.base/'config/last-full-success'
+        os.utime(marker,(CLOCK.timestamp()-604800,CLOCK.timestamp()-604800))
+        # small is more urgent: it runs and huge waits.
+        self.seed([('alice','huge',10,600),('alice','small',10,1200)])
+        result = self.run_backup()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(self.selected(), [('alice','small')])
+        # Once huge is the most urgent it runs alone; the launcher paces it.
+        (self.fixture/'calls.jsonl').unlink()
+        (self.fixture/'quota-counter').unlink()
+        self.control.update(quotas=[5000], resets=[1790003600])
+        self.seed([('alice','huge',10,7200),('alice','small',10,600)])
+        result = self.run_backup()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(self.selected(), [('alice','huge')])
+        self.assertIn('estimated_requests=1300',result.stdout)
+
+    def test_count_requests_attributes_pagination_and_skips_overhead(self):
+        output = '\n'.join([
+            'x: Requesting https://api.github.com/user/repos?per_page=100',
+            'x: Requesting https://api.github.com/repos/Alice/Demo/issues?per_page=100',
+            'x: Requesting https://api.github.com/repositories/7/issues?page=2',
+            'x: Requesting https://api.github.com/graphql (cross-references Alice/Demo issues page 1)',
+            'x: Requesting https://api.github.com/repos/alice/other/pulls/3',
+            'x: Updating other in /x/repositories/other/repository',
+        ])
+        self.assertEqual(backup_scheduler.count_requests(output), {('alice','demo'):2, ('alice','other'):1})
 
     def test_weekly_full_refresh_due_at_seven_days(self):
         marker = self.base/'config/last-full-success'
