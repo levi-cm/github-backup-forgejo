@@ -108,7 +108,8 @@ create_reader() {
   fi
 
   header_file=$(mktemp)
-  trap 'rm -f "$header_file"' RETURN
+  # EXIT too: die/errexit leave without RETURN, and the file holds the sync token.
+  trap 'rm -f -- "${header_file:-}"' RETURN EXIT
   make_auth_header "$header_file"
   reader_team_id=$(team_id "$header_file") || die "Readers team not found in $FORGEJO_ORGANIZATION"
   "$CURL_BIN" --fail --silent --show-error \

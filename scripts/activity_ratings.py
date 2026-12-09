@@ -7,6 +7,8 @@ import json
 import math
 import os
 import subprocess
+import signal
+import time
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -66,9 +68,27 @@ def rating_for_points(points):
     return 1 + sum(points >= threshold for threshold in THRESHOLDS)
 
 
-def git_output(arguments):
-    completed = subprocess.run(arguments, check=False, capture_output=True, text=True)
-    return completed.stdout if completed.returncode == 0 else ""
+def git_output(arguments, timeout=300):
+    # Rating refresh also runs inside the coordinator's lock. Include inherited
+    # child pipes in its deadline and fail instead of committing partial ratings.
+    process = subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, start_new_session=True)
+    try:
+        output, _ = process.communicate(timeout=timeout)
+        return output if process.returncode == 0 else ""
+    except subprocess.TimeoutExpired:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(process.pid, sig)
+            except ProcessLookupError:
+                break
+            if sig == signal.SIGTERM:
+                time.sleep(1)
+        process.wait(timeout=5)
+        raise RuntimeError('Activity-rating Git command exceeded finite deadline') from None
+    finally:
+        process.stdout.close()
+        process.stderr.close()
 
 
 def git_events(git_dir):
@@ -305,7 +325,7 @@ def main(argv=None):
         with backup_lock(arguments.base):
             write_ratings(arguments.base, calculate_ratings(arguments.base, clock), clock)
     except BlockingIOError:
-        print("Another backup or rating run holds .backup.lock", file=sys.stderr)
+        print("SKIP another backup or rating run holds .backup.lock", file=sys.stderr)
         return 75
     return 0
 

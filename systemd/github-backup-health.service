@@ -1,0 +1,27 @@
+[Unit]
+Description=Local GitHub backup and Forgejo health watchdog
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/github-backup-forgejo
+Environment=GITHUB_BACKUP_BASE=/opt/github-backup-forgejo
+Environment=GITHUB_BACKUP_USER=backup
+EnvironmentFile=-/etc/github-backup-forgejo/environment
+ExecStart=/usr/bin/python3 -B /opt/github-backup-forgejo/scripts/backup_health.py
+TimeoutStartSec=3min
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/github-backup-forgejo/config
+InaccessiblePaths=/var/lib/github-backup-forgejo/.config/gh /root/.config /etc/github-backup-forgejo
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=CAP_KILL CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH

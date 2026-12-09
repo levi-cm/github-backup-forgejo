@@ -1,0 +1,12 @@
+[Unit]
+Description=Check GitHub backup and Forgejo health every ten minutes
+
+[Timer]
+OnCalendar=*:07/10
+OnBootSec=2min
+Persistent=true
+AccuracySec=30s
+Unit=github-backup-health.service
+
+[Install]
+WantedBy=timers.target

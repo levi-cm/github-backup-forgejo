@@ -1,12 +1,11 @@
 [Unit]
-Description=Run activity-aware GitHub backup every five minutes
+Description=Run activity-aware GitHub backup every ten minutes
 
 [Timer]
-OnCalendar=*:0/5
+OnCalendar=*:0/10
 Persistent=true
 AccuracySec=1s
 Unit=github-backup.service
 
 [Install]
 WantedBy=timers.target
-

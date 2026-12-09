@@ -201,9 +201,9 @@ class ForgejoAssetTests(unittest.TestCase):
         self.assertIn("ExecStart=/opt/github-backup-forgejo/scripts/forgejo-sync.sh", unit)
         self.assertIn("/opt/github-backup-forgejo/.backup.lock", unit)
 
-    def test_sync_timer_runs_every_five_minutes_and_is_persistent(self) -> None:
+    def test_sync_timer_runs_every_ten_minutes_and_is_persistent(self) -> None:
         timer = (ROOT / "systemd/github-forgejo-sync.timer").read_text()
-        self.assertIn("OnCalendar=*:02/5", timer)
+        self.assertIn("OnCalendar=*:05/10", timer)
         self.assertIn("Persistent=true", timer)
 
     def test_reader_create_stores_secrets_privately_and_adds_read_team(self) -> None:
@@ -292,6 +292,44 @@ class ForgejoAssetTests(unittest.TestCase):
                 curl_log.read_text().count("/teams/23/members/agent-one"), 2,
                 "an idempotent rerun must repair missing team membership",
             )
+
+    def test_reader_create_failure_does_not_leave_sync_token_in_tmp(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            bin_dir = tmp / "bin"
+            scratch = tmp / "scratch"
+            bin_dir.mkdir()
+            scratch.mkdir()
+            token_file = tmp / "sync.token"
+            token_file.write_text("sync-secret-token\n")
+            os.chmod(token_file, 0o600)
+            fake_forgejo = bin_dir / "forgejo"
+            fake_forgejo.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  *'admin user list'*) printf 'ID Username Email\\n' ;;\n"
+                "esac\n"
+            )
+            fake_curl = bin_dir / "curl"  # Readers team is missing: create dies.
+            fake_curl.write_text("#!/bin/sh\nprintf '%s\\n' '[]'\n")
+            fake_forgejo.chmod(0o755)
+            fake_curl.chmod(0o755)
+            env = os.environ.copy()
+            env.update(
+                {
+                    "FORGEJO_BIN": str(fake_forgejo),
+                    "CURL_BIN": str(fake_curl),
+                    "FORGEJO_RUN_USER": str(os.getuid()),
+                    "FORGEJO_READER_SECRETS_DIR": str(tmp / "readers"),
+                    "FORGEJO_SYNC_TOKEN_FILE": str(token_file),
+                    "FORGEJO_CA_FILE": str(tmp / "ca.crt"),
+                    "TMPDIR": str(scratch),
+                }
+            )
+            result = run(str(ROOT / "scripts/forgejo-user.sh"), "create", "agent-one", env=env)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("Readers team not found", result.stderr)
+            self.assertEqual(list(scratch.iterdir()), [])
 
     def test_reader_revoke_deletes_account_and_local_secret(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:

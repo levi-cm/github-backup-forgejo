@@ -5,6 +5,10 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=28h
+TimeoutStopSec=3h
+KillMode=mixed
+SuccessExitStatus=75
 User=backup
 Group=backup
 WorkingDirectory=/opt/github-backup-forgejo
@@ -18,3 +22,4 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 ProtectHome=false
+
